@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,16 @@ from eclipse_trajectory.export.evidence import as_evidence_ref, extract_evidence
 from eclipse_trajectory.export.timeline import write_timeline
 from eclipse_trajectory.ingest.video import inspect_video
 from eclipse_trajectory.models.local_vlm import LocalOpenAICompatibleBackend
-from eclipse_trajectory.models.prompts import SYSTEM_PROMPT, event_prompt
-from eclipse_trajectory.privacy.redact import suppress_likely_identifiers
+from eclipse_trajectory.models.probes import (
+    PROBE_PROMPT_VERSION,
+    PROBE_SYSTEM_PROMPT,
+    probe_prompt,
+)
+from eclipse_trajectory.models.prompts import PROMPT_VERSION, SYSTEM_PROMPT, event_prompt
+from eclipse_trajectory.privacy.redact import (
+    suppress_likely_identifiers,
+    suppress_probe_identifiers,
+)
 from eclipse_trajectory.schemas import (
     ActionEvidence,
     ActionRecord,
@@ -29,6 +38,7 @@ from eclipse_trajectory.schemas import (
     SemanticAction,
     VideoMetadata,
     VLMNormalizedOutput,
+    VLMProbeOutput,
     WindowRecord,
 )
 from eclipse_trajectory.synthesis.hierarchy import synthesize_hierarchy
@@ -40,6 +50,24 @@ from eclipse_trajectory.util import (
     stage_is_current,
     write_stage_marker,
 )
+
+
+@dataclass(frozen=True)
+class LocalInferenceProgress:
+    processed_this_run: int
+    completed_events: int
+    total_events: int
+    complete: bool
+    actions: list[ActionRecord]
+
+
+@dataclass(frozen=True)
+class LocalWindowInferenceProgress:
+    processed_this_run: int
+    completed_windows: int
+    total_windows: int
+    complete: bool
+    actions: list[ActionRecord]
 
 
 def run_pipeline(video_path: Path, config: ProjectConfig) -> Path:
@@ -147,18 +175,26 @@ def run_local_inference(
     endpoint: str,
     model: str,
     redact_likely_identifiers: bool = True,
-) -> list[ActionRecord]:
+    max_events: int | None = None,
+) -> LocalInferenceProgress:
+    if max_events is not None and max_events < 1:
+        raise ValueError("max_events must be at least 1")
     session_dir = session_dir.resolve()
     events = [
         CandidateEvent.model_validate(item)
         for item in read_jsonl(session_dir / "candidate_events.jsonl")
     ]
     backend = LocalOpenAICompatibleBackend(endpoint, model, session_dir)
+    backend.require_model()
     run_id = canonical_hash(
         {
             "backend": "local_openai_compatible",
             "endpoint": endpoint.rstrip("/"),
             "model": model,
+            "model_provenance": backend.provenance,
+            "prompt_version": PROMPT_VERSION,
+            "output_contract": "strict_all_fields_v1",
+            "redact_likely_identifiers": redact_likely_identifiers,
         }
     )[:16]
     output_path = session_dir / "model_outputs.jsonl"
@@ -170,10 +206,10 @@ def run_local_inference(
             if item.get("run_id") == run_id
         }
 
+    pending = [event for event in events if event.event_id not in completed]
+    selected = pending[:max_events] if max_events is not None else pending
     with output_path.open("a", encoding="utf-8", newline="\n") as handle:
-        for event in events:
-            if event.event_id in completed:
-                continue
+        for event in selected:
             normalized = backend.infer(event)
             if redact_likely_identifiers:
                 normalized = suppress_likely_identifiers(normalized)
@@ -189,6 +225,15 @@ def run_local_inference(
             handle.flush()
             completed[event.event_id] = record
 
+    if len(completed) != len(events):
+        return LocalInferenceProgress(
+            processed_this_run=len(selected),
+            completed_events=len(completed),
+            total_events=len(events),
+            complete=False,
+            actions=[],
+        )
+
     actions = [
         _model_action(
             index,
@@ -202,7 +247,111 @@ def run_local_inference(
     synthesize_hierarchy(session_dir)
     write_timeline(session_dir, actions)
     _mark_active_model(session_dir, backend.provenance, run_id)
-    return actions
+    return LocalInferenceProgress(
+        processed_this_run=len(selected),
+        completed_events=len(completed),
+        total_events=len(events),
+        complete=True,
+        actions=actions,
+    )
+
+
+def run_local_window_inference(
+    session_dir: Path,
+    endpoint: str,
+    model: str,
+    redact_likely_identifiers: bool = True,
+    max_windows: int | None = None,
+) -> LocalWindowInferenceProgress:
+    """Infer visible activity across every overlapping five-second window."""
+    if max_windows is not None and max_windows < 1:
+        raise ValueError("max_windows must be at least 1")
+    session_dir = session_dir.resolve()
+    windows = [
+        WindowRecord.model_validate(item) for item in read_jsonl(session_dir / "windows.jsonl")
+    ]
+    backend = LocalOpenAICompatibleBackend(endpoint, model, session_dir)
+    backend.require_model()
+    provenance = {
+        **backend.provenance,
+        "inference_source": "overlapping_five_second_windows",
+        "window_prompt_version": PROBE_PROMPT_VERSION,
+    }
+    run_id = canonical_hash(
+        {
+            "backend": "local_openai_compatible",
+            "endpoint": endpoint.rstrip("/"),
+            "model": model,
+            "model_provenance": provenance,
+            "prompt_version": PROMPT_VERSION,
+            "window_prompt_version": PROBE_PROMPT_VERSION,
+            "output_contract": "visible_window_activity_v1",
+            "redact_likely_identifiers": redact_likely_identifiers,
+        }
+    )[:16]
+    output_path = session_dir / "model_outputs.jsonl"
+    completed: dict[str, dict[str, Any]] = {}
+    if output_path.exists():
+        completed = {
+            str(item["window_id"]): item
+            for item in read_jsonl(output_path)
+            if item.get("run_id") == run_id and isinstance(item.get("window_id"), str)
+        }
+
+    pending = [window for window in windows if window.window_id not in completed]
+    selected = pending[:max_windows] if max_windows is not None else pending
+    with output_path.open("a", encoding="utf-8", newline="\n") as handle:
+        for window in selected:
+            normalized = backend.infer_probe(
+                "window",
+                PROBE_SYSTEM_PROMPT,
+                probe_prompt("window", window, window.evidence),
+                window.evidence,
+            )
+            if redact_likely_identifiers:
+                normalized = suppress_probe_identifiers(normalized)
+            record = {
+                "run_id": run_id,
+                "window_id": window.window_id,
+                "raw_response": backend.last_raw_text,
+                "normalized_output": normalized.model_dump(mode="json"),
+                "provenance": provenance,
+                "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            handle.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+            handle.flush()
+            completed[window.window_id] = record
+
+    if len(completed) != len(windows):
+        return LocalWindowInferenceProgress(
+            processed_this_run=len(selected),
+            completed_windows=len(completed),
+            total_windows=len(windows),
+            complete=False,
+            actions=[],
+        )
+
+    outputs = [
+        VLMProbeOutput.model_validate(completed[window.window_id]["normalized_output"])
+        for window in windows
+    ]
+    if redact_likely_identifiers:
+        outputs = [suppress_probe_identifiers(output) for output in outputs]
+    actions = [
+        _window_model_action(index, window, output, provenance)
+        for index, (window, output) in enumerate(zip(windows, outputs, strict=True))
+    ]
+    atomic_write_jsonl(session_dir / "actions.jsonl", actions)
+    synthesize_hierarchy(session_dir)
+    write_timeline(session_dir, actions)
+    _mark_active_model(session_dir, provenance, run_id, len(actions))
+    return LocalWindowInferenceProgress(
+        processed_this_run=len(selected),
+        completed_windows=len(completed),
+        total_windows=len(windows),
+        complete=True,
+        actions=actions,
+    )
 
 
 def _model_action(
@@ -237,7 +386,7 @@ def _model_action(
         ),
         low_level_instruction=output.low_level_instruction,
         high_level_summary=output.high_level_summary,
-        episode_label=output.episode_label or "unknown_episode",
+        episode_label=output.episode_label or "unknown_stage",
         context_transition=output.context_transition,
         state_before={"visible_value": output.visible_value_before},
         state_after={"visible_value": output.visible_value_after},
@@ -249,6 +398,51 @@ def _model_action(
         field_sources={
             "primitive_action.type": "local_vlm_inference",
             "semantic_action": "local_vlm_inference",
+            "clinical_intent": None,
+        },
+        model_provenance=provenance,
+        ontology_version="0.1.0",
+    )
+
+
+def _window_model_action(
+    index: int,
+    window: WindowRecord,
+    output: VLMProbeOutput,
+    provenance: dict[str, object],
+) -> ActionRecord:
+    regions = [window.strongest_changed_region] if window.strongest_changed_region else []
+    description = output.visible_transition or output.inferred_user_activity or output.observation
+    return ActionRecord(
+        session_id=window.session_id,
+        action_id=f"window_action_{index:06d}",
+        source_window_ids=[window.window_id],
+        start_time_seconds=window.start_time_seconds,
+        end_time_seconds=window.end_time_seconds,
+        primitive_action=PrimitiveAction(
+            type="unknown_action",
+            confidence=output.confidence,
+            alternatives=output.uncertainties,
+        ),
+        semantic_action=SemanticAction(
+            workspace=output.visible_workspace,
+            description=description,
+            confidence=output.confidence,
+        ),
+        low_level_instruction=output.visible_transition or output.observation,
+        high_level_summary=output.inferred_user_activity,
+        episode_label=output.workflow_stage,
+        context_transition="unknown",
+        state_before=None,
+        state_after=None,
+        evidence=ActionEvidence(
+            frames=window.evidence,
+            changed_regions=regions,
+            inference_sources=["overlapping_window_evidence", "local_vlm"],
+        ),
+        field_sources={
+            "primitive_action.type": "unobserved_from_screenshots",
+            "semantic_action": "local_vlm_window_inference",
             "clinical_intent": None,
         },
         model_provenance=provenance,
@@ -372,10 +566,14 @@ def _write_manifest(
     atomic_write_json(session_dir / "manifest.json", manifest)
 
 
-def _mark_active_model(session_dir: Path, provenance: dict[str, object], run_id: str) -> None:
+def _mark_active_model(
+    session_dir: Path, provenance: dict[str, object], run_id: str, action_count: int | None = None
+) -> None:
     manifest_path = session_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["active_backend"] = "local_openai_compatible"
     manifest["active_model_run_id"] = run_id
     manifest["active_model_provenance"] = provenance
+    if action_count is not None:
+        manifest.setdefault("counts", {})["actions"] = action_count
     atomic_write_json(manifest_path, manifest)

@@ -5,8 +5,7 @@ backends:
     description: "Reports measured visual state changes without guessing GUI actions."
   local_openai_compatible:
     enabled: false
-    endpoint: "http://127.0.0.1:8000/v1"
+    endpoint: "http://127.0.0.1:11434/v1"
     model: null
     localhost_only: true
-    description: "Optional local multimodal server (for example vLLM or llama.cpp)."
-
+    description: "Optional local multimodal server (Ollama is the documented Windows path)."

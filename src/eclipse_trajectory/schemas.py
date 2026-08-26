@@ -187,6 +187,17 @@ class VLMNormalizedOutput(StrictModel):
     clinical_intent: None = None
 
 
+class VLMProbeOutput(StrictModel):
+    scope: Literal["frame", "window"]
+    observation: str
+    visible_transition: str | None
+    inferred_user_activity: str | None
+    workflow_stage: str
+    visible_workspace: str | None
+    confidence: float | None = Field(ge=0.0, le=1.0)
+    uncertainties: list[str]
+
+
 class AnnotationSourceRef(StrictModel):
     record_type: Literal["event", "window"]
     record_id: str

@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from eclipse_trajectory.models.local_vlm import LocalOpenAICompatibleBackend, _parse_json_object
+from eclipse_trajectory.models.local_vlm import (
+    LocalOpenAICompatibleBackend,
+    _normalize_common_output,
+    _parse_json_object,
+)
 from eclipse_trajectory.schemas import CandidateEvent, EvidenceRef
 
 
@@ -29,6 +33,11 @@ def test_backend_accepts_loopback_and_parses_fenced_json(tmp_path: Path) -> None
     assert _parse_json_object('```json\n{"primitive_action_type":"unknown_action"}\n```') == {
         "primitive_action_type": "unknown_action"
     }
+
+
+def test_backend_normalizes_percentage_confidence() -> None:
+    assert _normalize_common_output('{"confidence": 85}') == {"confidence": 0.85}
+    assert _normalize_common_output('{"confidence": 0.85}') == {"confidence": 0.85}
 
 
 def test_backend_sends_images_to_local_openai_compatible_server(tmp_path: Path) -> None:
@@ -58,11 +67,46 @@ def test_backend_sends_images_to_local_openai_compatible_server(tmp_path: Path) 
     )
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/v1/models":
+                response = {"data": [{"id": "synthetic-model"}, {"id": "another-model"}]}
+            elif self.path == "/api/tags":
+                response = {
+                    "models": [
+                        {
+                            "model": "synthetic-model",
+                            "digest": "a" * 64,
+                            "details": {
+                                "format": "gguf",
+                                "quantization_level": "Q4_K_M",
+                                "parameter_size": "4B",
+                            },
+                            "capabilities": ["vision", "completion"],
+                        }
+                    ]
+                }
+            else:
+                self.send_error(404)
+                return
+            payload = json.dumps(response).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers["Content-Length"])
             request = json.loads(self.rfile.read(length))
             assert request["model"] == "synthetic-model"
-            image_url = request["messages"][1]["content"][1]["image_url"]["url"]
+            assert request["temperature"] == 0
+            assert request["response_format"]["type"] == "json_schema"
+            response_schema = request["response_format"]["json_schema"]["schema"]
+            assert set(response_schema["required"]) == set(response_schema["properties"])
+            assert "unknown_stage" in response_schema["properties"]["episode_label"]["enum"]
+            content = request["messages"][1]["content"]
+            image_part = next(item for item in content if item["type"] == "image_url")
+            image_url = image_part["image_url"]["url"]
             assert image_url.startswith("data:image/jpeg;base64,")
             response = {
                 "choices": [
@@ -90,6 +134,9 @@ def test_backend_sends_images_to_local_openai_compatible_server(tmp_path: Path) 
         backend = LocalOpenAICompatibleBackend(
             f"http://127.0.0.1:{server.server_port}/v1", "synthetic-model", tmp_path
         )
+        assert backend.require_model() == ["another-model", "synthetic-model"]
+        assert backend.provenance["checkpoint_sha256"] == "a" * 64
+        assert backend.provenance["quantization"] == "Q4_K_M"
         result = backend.infer(event)
     finally:
         server.shutdown()

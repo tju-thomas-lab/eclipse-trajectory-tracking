@@ -67,15 +67,56 @@ each image to a data URL only in memory for a localhost request.
 
 ## Local multimodal inference
 
-Start an OpenAI-compatible multimodal server bound to loopback, then run:
+On Windows, the tested path is Ollama with `qwen3-vl:4b-instruct`. The 4-bit model is about 3.3 GB
+and is the conservative starting point for an 8 GB GPU. Install and download it during an approved
+setup phase (the download uses the network, but inference uses the loopback API):
+
+```powershell
+winget install --id Ollama.Ollama --exact
+ollama pull qwen3-vl:4b-instruct
+uv run eclipse-trajectory vlm-status --model qwen3-vl:4b-instruct
+```
+
+First process one pending event as a smoke test. Partial inference is cached in
+`model_outputs.jsonl`, but does not replace the active actions or timeline:
 
 ```powershell
 uv run eclipse-trajectory infer-actions output/session_<hash> `
   --backend local-openai-compatible `
-  --endpoint http://127.0.0.1:8000/v1 `
-  --model YOUR_LOCAL_MODEL
-uv run eclipse-trajectory synthesize output/session_<hash>
+  --model qwen3-vl:4b-instruct `
+  --max-events 1
 ```
+
+For prompt/model experiments, probe one extracted five-second window without touching active
+results. The matching single-frame probes use that window's before, interaction, or after evidence:
+
+```powershell
+uv run eclipse-trajectory probe-vlm output/session_<hash> --scope window --window-index 4
+uv run eclipse-trajectory probe-vlm output/session_<hash> `
+  --scope frame --window-index 4 --frame-role after
+```
+
+Probe responses are appended to `vlm_probes.jsonl`. The command prints stage/confidence metadata,
+not visible screen text. A single frame describes state only; it cannot establish what action or
+transition occurred.
+
+If that succeeds, omit `--max-events` to resume and finish every candidate event:
+
+```powershell
+uv run eclipse-trajectory infer-actions output/session_<hash> `
+  --backend local-openai-compatible `
+  --model qwen3-vl:4b-instruct
+uv run eclipse-trajectory infer-windows output/session_<hash> `
+  --model qwen3-vl:4b-instruct
+uv run eclipse-trajectory review output/session_<hash>
+uv run eclipse-trajectory build-training-app output/session_<hash> INPUT_VIDEO
+```
+
+The default endpoint is Ollama's `http://127.0.0.1:11434/v1`. Pass `--endpoint` to use a different
+OpenAI-compatible server. A full inference run writes normalized actions, workflow-stage episodes,
+the session summary, manifest provenance, and the local HTML timeline. Re-running the same command
+resumes from completed event outputs. See [the local VLM runbook](docs/local_vlm.md) for checks,
+privacy boundaries, model selection, and troubleshooting.
 
 An offline model or visual annotator can also return one validated JSON bundle. This is useful when
 small UI edits are visible in rolling-window evidence but do not create their own candidate event:
@@ -101,16 +142,33 @@ Useful commands:
 eclipse-trajectory inspect INPUT_VIDEO
 eclipse-trajectory preprocess INPUT_VIDEO --config configs/offline.yaml
 eclipse-trajectory detect SESSION_DIRECTORY
+eclipse-trajectory vlm-status --model MODEL
+eclipse-trajectory probe-vlm SESSION_DIRECTORY --scope window --window-index INDEX
 eclipse-trajectory infer-actions SESSION_DIRECTORY --backend deterministic
+eclipse-trajectory infer-windows SESSION_DIRECTORY --model MODEL
 eclipse-trajectory import-annotations SESSION_DIRECTORY ANNOTATION_BUNDLE
 eclipse-trajectory synthesize SESSION_DIRECTORY
 eclipse-trajectory review SESSION_DIRECTORY
+eclipse-trajectory build-training-app SESSION_DIRECTORY SOURCE_VIDEO [--destination DIRECTORY]
 eclipse-trajectory export SESSION_DIRECTORY --format jsonl
 eclipse-trajectory run INPUT_VIDEO --config configs/offline.yaml
 ```
 
-`review` opens (or prints the path to) the local timeline. Reviewer edits are intentionally not yet
-implemented in the static baseline; `review_corrections.jsonl` is reserved as an append-only layer.
+`review` rebuilds and opens (or prints the path to) the local timeline. When the session contains a
+validated `visual_reference_annotations.json` bundle, the timeline becomes a model-versus-reference
+report with coverage scores, side-by-side labels, filters, and missed-reference events. The bundle is
+read-only reference data: it does not replace `model_outputs.jsonl` or `actions.jsonl`. Reviewer edits
+are intentionally not yet implemented in the static baseline; `review_corrections.jsonl` is reserved
+as an append-only layer.
+
+`build-training-app` creates a standalone clinical training experience from the approved workflow
+record and matching source video. The generated app includes Overview, Watch, Guided practice, and
+searchable Reference modes; full-video and per-step playback; instructional focus cues; completion
+checks; and embedded local assets. The source-video hash must match the session manifest.
+When the session contains a hash-bound `cursor_track.jsonl`, the app also renders its normalized,
+time-aligned cursor path and button-down pulses over both full and guided video playback. Record the
+cursor at capture time when possible; videos that do not encode cursor pixels cannot yield a real
+cursor path after the fact.
 See [architecture](docs/architecture.md), [data schema](docs/data_schema.md), [security](docs/security.md),
 and [validation](docs/validation.md).
 
